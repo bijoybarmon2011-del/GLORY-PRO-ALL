@@ -3251,6 +3251,7 @@ DEVICES_FILE = os.path.join(CURRENT_DIR, "devices.json")
 GLORY_FILE = os.path.join(CURRENT_DIR, "glory.json")
 CLAN_HISTORY_FILE = os.path.join(CURRENT_DIR, "clan_history.json")
 USERS_FILE = os.path.join(CURRENT_DIR, "users.json")
+DEVICE_REGISTRY_FILE = os.path.join(CURRENT_DIR, "device_registry.json")
 COUPONS_FILE = os.path.join(CURRENT_DIR, "coupons.json")
 NOTICES_FILE = os.path.join(CURRENT_DIR, "notices.json")
 TEAMS_DIR = os.path.join(CURRENT_DIR, "teams")
@@ -5246,7 +5247,8 @@ async def create_four_accounts(region: str, clan_id: str, count: int = 4, passwo
             already_used_bonus = bool(bonus_user.get(
                 "first_account_bonus_claimed", bool(bonus_user.get("guilds"))
             )) if bonus_user else True
-            if bonus_user and not bonus_user.get("is_admin") and not already_used_bonus:
+            bonus_is_eligible = bool(bonus_user.get("first_account_bonus_eligible", True)) if bonus_user else False
+            if bonus_user and not bonus_user.get("is_admin") and bonus_is_eligible and not already_used_bonus:
                 bonus_user["credits"] = int(bonus_user.get("credits", 0)) + 4
                 bonus_user["first_account_bonus_claimed"] = True
                 bonus_user["first_account_bonus_at"] = time.time()
@@ -5618,26 +5620,60 @@ async def api_account_restart(request):
 
 
 # User Auth APIs
+def _load_device_registry() -> dict:
+    try:
+        with open(DEVICE_REGISTRY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {}
+
+
+def _save_device_registry(registry: dict):
+    tmp_path = DEVICE_REGISTRY_FILE + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(registry, f, indent=2)
+    os.replace(tmp_path, DEVICE_REGISTRY_FILE)
+
+
 async def api_register(request):
     body = await request.json()
     u = str(body.get("username", "")).strip().lower()
     p = str(body.get("password", "")).strip()
+    device_id = str(body.get("device_id", "")).strip()
     if not u or len(p) < 4:
         return aiohttp.web.json_response({"ok": False, "error": "Invalid username or password"})
+    if len(device_id) < 20 or len(device_id) > 128:
+        return aiohttp.web.json_response({"ok": False, "error": "Device verification failed. Please refresh and try again."})
     users = load_users()
     if u in users:
         return aiohttp.web.json_response({"ok": False, "error": "Username already exists"})
+
+    # Store only a one-way hash of the browser's persistent device token.
+    device_hash = hashlib.sha256(device_id.encode("utf-8")).hexdigest()
+    registry = _load_device_registry()
+    is_first_account_on_device = device_hash not in registry
+    starter_credits = 4 if is_first_account_on_device else 0
+    registry.setdefault(device_hash, {"first_username": u, "created": time.time()})
+    _save_device_registry(registry)
+
     users[u] = {
         "password": _hash_password(p),
         "is_admin": False,
-        "credits": 4,
-        "first_account_bonus_claimed": False,
+        "credits": starter_credits,
+        "first_account_bonus_claimed": not is_first_account_on_device,
+        "first_account_bonus_eligible": is_first_account_on_device,
+        "device_hash": device_hash,
         "credit_policy_v2": True,
         "guilds": [],
         "created": time.time(),
     }
     save_users(users)
-    return aiohttp.web.json_response({"ok": True})
+    return aiohttp.web.json_response({
+        "ok": True,
+        "starter_credits": starter_credits,
+        "message": "Account created" if starter_credits else "This device has already used its starter credits."
+    })
 
 
 async def api_login(request):
@@ -5648,6 +5684,15 @@ async def api_login(request):
     user_rec = users.get(u)
     if not user_rec or user_rec.get("password") != _hash_password(p):
         return aiohttp.web.json_response({"ok": False, "error": "Invalid credentials"})
+    device_id = str(body.get("device_id", "")).strip()
+    if len(device_id) >= 20 and len(device_id) <= 128:
+        device_hash = hashlib.sha256(device_id.encode("utf-8")).hexdigest()
+        registry = _load_device_registry()
+        registry.setdefault(device_hash, {"first_username": u, "created": time.time()})
+        _save_device_registry(registry)
+        if not user_rec.get("device_hash"):
+            user_rec["device_hash"] = device_hash
+            save_users(users)
     tok = _make_session_token()
     _sessions[tok] = {"username": u, "is_admin": user_rec.get("is_admin", False)}
     resp = aiohttp.web.json_response({"ok": True, "is_admin": user_rec.get("is_admin", False)})

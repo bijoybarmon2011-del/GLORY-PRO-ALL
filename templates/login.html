@@ -141,7 +141,21 @@ async function submitForm(e){
     if(password!==c){err.innerText="❌ Passwords don't match!";btn.classList.remove("loading");return;}
   }
   try{
-    const r=await fetch("/api/auth/"+mode,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username,password})});
+    // Keep one persistent browser/device token so creating another username
+    // on this same device cannot claim the starter credits again.
+    let deviceId="";
+    try{
+      deviceId=localStorage.getItem("bijoy_glory_device_id")||"";
+      if(!deviceId){
+        deviceId=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():("bg-"+Date.now().toString(36)+"-"+Math.random().toString(36).slice(2)+"-"+Math.random().toString(36).slice(2));
+        localStorage.setItem("bijoy_glory_device_id",deviceId);
+      }
+    }catch(storageError){
+      err.innerText="Please enable browser storage to create an account.";
+      btn.classList.remove("loading");
+      return;
+    }
+    const r=await fetch("/api/auth/"+mode,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username,password,device_id:deviceId})});
     const d=await r.json();
     if(d.ok){
       if(mode==="register"){
